@@ -1,0 +1,431 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local player = Players.LocalPlayer
+
+-- Parâmetros e tema
+local BOOSTED_SPEED = 110
+local DEFAULT_FOV = workspace.CurrentCamera.FieldOfView
+local BOOSTED_FOV = 110
+local normalSpeed = 16
+
+local colBG = Color3.fromRGB(28,24,44)
+local colHeader = Color3.fromRGB(50,38,85)
+local colAccent = Color3.fromRGB(132,85,255)
+local colBtn = Color3.fromRGB(99,102,241)
+local colBtnOn = Color3.fromRGB(52,211,153)
+local colBtnDanger = Color3.fromRGB(239,68,68)
+local colTxt = Color3.fromRGB(240,240,255)
+local colTxtSub = Color3.fromRGB(180,180,200)
+local mapTransparency = 0.5
+
+local screenGui, mainFrame, openBtn
+local buttonList = {}
+
+local savedCFrame, saved = nil, false
+local noclipActive, noclipConn, noclipBaseActive = false, nil, false
+local speedActive, fovBoostActive, floatActive = false, false, false
+local floatPart = nil
+local aimbotActive = false
+
+---------------------------------------------------------------------
+-- Funções utilitárias
+---------------------------------------------------------------------
+local function makeUICorner(obj, rad)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, rad or 10)
+    c.Parent = obj
+end
+
+local function makeDraggable(gui, dragBar)
+    local dragging, dragInput, mousePos, guiStartPos = false
+    local dragTarget = dragBar or gui
+    dragTarget.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging, mousePos, guiStartPos = true, input.Position, gui.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    dragTarget.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement then dragInput = input end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local delta = input.Position - mousePos
+            gui.Position = UDim2.new(guiStartPos.X.Scale, guiStartPos.X.Offset+delta.X, guiStartPos.Y.Scale, guiStartPos.Y.Offset+delta.Y)
+        end
+    end)
+end
+
+local function isCharacterPart(part)
+    if not part or not part.Parent then return false end
+    local parent = part.Parent
+    if Players:GetPlayerFromCharacter(parent) then return true end
+    if parent:IsA("Accessory") then return true end
+    if parent:FindFirstChildOfClass("Humanoid") then return true end
+    return false
+end
+
+-- Descobre as partes de chão sob o player
+local function getFloorPartsUnderPlayer()
+    local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return {} end
+    local px, py, pz = root.Position.X, root.Position.Y, root.Position.Z
+    local psize = root.Size or Vector3.new(2,2,1)
+    local results = {}
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and obj.CanCollide and not isCharacterPart(obj) then
+            local topY = obj.Position.Y + obj.Size.Y/2
+            if math.abs(obj.Position.X - px) <= (obj.Size.X/2 + psize.X/2 + 3)
+            and math.abs(obj.Position.Z - pz) <= (obj.Size.Z/2 + psize.Z/2 + 3)
+            and topY < py - 0.5 and topY > py - 12 then
+                results[obj] = true
+            end
+        end
+    end
+    return results
+end
+
+-- Salva transparência original só uma vez por parte
+local originalTransparency = {}
+
+-- Ativa/desativa noclip base otimizado (só muda transparência, nunca colisão, nunca mexe no chão nem em personagens)
+local function setNoclipBase(state)
+    if state then
+        local floorParts = getFloorPartsUnderPlayer()
+        for _, part in ipairs(workspace:GetDescendants()) do
+            if part:IsA("BasePart") and not isCharacterPart(part) then
+                if not floorParts[part] then
+                    if originalTransparency[part] == nil then
+                        originalTransparency[part] = part.Transparency
+                    end
+                    part.Transparency = mapTransparency
+                end
+            end
+        end
+    else
+        for part, orig in pairs(originalTransparency) do
+            if part and part.Parent then
+                part.Transparency = orig or 0
+            end
+        end
+        originalTransparency = {}
+    end
+end
+
+-----------------------------------------------------------------------------
+-- AIMBOT: Faz projéteis/todos Parts nomeados "Bullet" ou "Proj" mirarem no player mais próximo
+-----------------------------------------------------------------------------
+local aimbotConn = nil
+local function getNearestEnemy()
+    local myChar = player.Character
+    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local nearest, minDist = nil, math.huge
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= player and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") then
+            local dist = (myRoot.Position - plr.Character.HumanoidRootPart.Position).Magnitude
+            if dist < minDist then
+                nearest, minDist = plr.Character.HumanoidRootPart, dist
+            end
+        end
+    end
+    return nearest
+end
+
+local function setAimbot(state)
+    if aimbotConn then aimbotConn:Disconnect() aimbotConn = nil end
+    aimbotActive = state
+    if state then
+        aimbotConn = RunService.Heartbeat:Connect(function()
+            for _, obj in ipairs(workspace:GetDescendants()) do
+                if obj:IsA("BasePart") and (obj.Name:lower():find("bullet") or obj.Name:lower():find("proj")) and obj.Velocity.Magnitude > 1 then
+                    if (not obj:IsDescendantOf(player.Character)) then
+                        local target = getNearestEnemy()
+                        if target then
+                            local dir = (target.Position - obj.Position).Unit
+                            obj.Velocity = dir * obj.Velocity.Magnitude
+                        end
+                    end
+                end
+            end
+        end)
+    end
+end
+
+---------------------------------------------------------------------
+-- MENU
+---------------------------------------------------------------------
+local function createMenu()
+    if player.PlayerGui:FindFirstChild("Hub11UI") then player.PlayerGui.Hub11UI:Destroy() end
+    if screenGui then screenGui:Destroy() end
+    screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "Hub11UI"
+    screenGui.Parent = player:WaitForChild("PlayerGui")
+    screenGui.ResetOnSpawn = false
+
+    mainFrame = Instance.new("Frame")
+    mainFrame.Size = UDim2.new(0, 230, 0, 260)
+    mainFrame.Position = UDim2.new(0.5, -115, 0.5, -130)
+    mainFrame.BackgroundColor3 = colBG
+    mainFrame.BorderSizePixel = 0
+    mainFrame.Parent = screenGui
+    mainFrame.ClipsDescendants = true
+    makeUICorner(mainFrame, 14)
+    mainFrame.ZIndex = 10
+
+    local header = Instance.new("Frame")
+    header.Size = UDim2.new(1,0,0,32)
+    header.BackgroundColor3 = colHeader
+    header.BorderSizePixel = 0
+    header.Parent = mainFrame
+    header.ZIndex = 11
+    makeUICorner(header, 14)
+
+    local title = Instance.new("TextLabel")
+    title.Text = "💠 11' hub"
+    title.Font = Enum.Font.GothamBlack
+    title.TextSize = 17
+    title.TextColor3 = colAccent
+    title.BackgroundTransparency = 1
+    title.Size = UDim2.new(1, -60, 1, 0)
+    title.Position = UDim2.new(0, 16, 0, 0)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = header
+    title.ZIndex = 12
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0,24,0,24)
+    closeBtn.Position = UDim2.new(1,-28,0,4)
+    closeBtn.BackgroundColor3 = colBtnDanger
+    closeBtn.Text = "✕"
+    closeBtn.TextColor3 = Color3.fromRGB(255,255,255)
+    closeBtn.Font = Enum.Font.GothamBlack
+    closeBtn.TextSize = 15
+    closeBtn.ZIndex = 12
+    closeBtn.Parent = header
+    makeUICorner(closeBtn, 8)
+    closeBtn.MouseButton1Click:Connect(function()
+        mainFrame.Visible = false
+        openBtn.Visible = true
+    end)
+    makeDraggable(mainFrame, header)
+
+    local subtitle = Instance.new("TextLabel")
+    subtitle.Text = "Utilidades rápidas e seguras!"
+    subtitle.Font = Enum.Font.Gotham
+    subtitle.TextSize = 13
+    subtitle.TextColor3 = colTxtSub
+    subtitle.BackgroundTransparency = 1
+    subtitle.Size = UDim2.new(1,-34,0,18)
+    subtitle.Position = UDim2.new(0,17,0,34)
+    subtitle.TextXAlignment = Enum.TextXAlignment.Left
+    subtitle.Parent = mainFrame
+    subtitle.ZIndex = 11
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -16, 1, -62)
+    scroll.Position = UDim2.new(0,8, 0, 54)
+    scroll.BackgroundTransparency = 1
+    scroll.BorderSizePixel = 0
+    scroll.CanvasSize = UDim2.new(0,0,0,240)
+    scroll.ScrollBarThickness = 6
+    scroll.Parent = mainFrame
+    scroll.ZIndex = 10
+
+    local btnY, btnH, btnPad = 0, 22, 6
+    local function makeButton(txt, icon, color, callback)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, -8, 0, btnH)
+        btn.Position = UDim2.new(0,4, 0, btnY)
+        btn.BackgroundColor3 = color or colBtn
+        btn.TextColor3 = colTxt
+        btn.Text = (icon and (icon.." ") or "")..txt
+        btn.Font = Enum.Font.GothamSemibold
+        btn.TextSize = 12
+        btn.ZIndex = 12
+        btn.Parent = scroll
+        makeUICorner(btn, 7)
+        btn.MouseButton1Click:Connect(callback)
+        btnY = btnY + btnH + btnPad
+        scroll.CanvasSize = UDim2.new(0,0,0,btnY+btnPad)
+        table.insert(buttonList, btn)
+        return btn
+    end
+
+    makeButton("Salvar posição", "📌", colBtn, function()
+        local character = player.Character or player.CharacterAdded:Wait()
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if root then
+            savedCFrame = root.CFrame
+            saved = true
+            buttonList[1].Text = "✅ Salvo!"
+            task.wait(0.7) buttonList[1].Text = "📌 Salvar posição"
+        end
+    end)
+    makeButton("Teleportar", "⚡", colBtn, function()
+        local character = player.Character or player.CharacterAdded:Wait()
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if saved and savedCFrame and root then
+            root.CFrame = savedCFrame
+            buttonList[2].Text = "✅ Teleportado!"
+            task.wait(0.7) buttonList[2].Text = "⚡ Teleportar"
+        end
+    end)
+    makeButton("Noclip", "👻", colBtn, function()
+        noclipActive = not noclipActive
+        buttonList[3].BackgroundColor3 = noclipActive and colBtnOn or colBtn
+        if noclipActive then
+            if noclipConn then noclipConn:Disconnect() end
+            noclipConn = RunService.Heartbeat:Connect(function()
+                local char = player.Character
+                if not char then return end
+                for _, pt in ipairs(char:GetChildren()) do
+                    if pt:IsA("BasePart") then pt.CanCollide = false end
+                end
+            end)
+        else
+            if noclipConn then pcall(function() noclipConn:Disconnect() end) noclipConn = nil end
+            local char = player.Character
+            if char then
+                for _, pt in ipairs(char:GetChildren()) do
+                    if pt:IsA("BasePart") then pt.CanCollide = true end
+                end
+            end
+        end
+    end)
+    makeButton("Noclip Base", "🏛️", colBtn, function()
+        noclipBaseActive = not noclipBaseActive
+        buttonList[4].BackgroundColor3 = noclipBaseActive and colBtnOn or colBtn
+        setNoclipBase(noclipBaseActive)
+    end)
+    makeButton("Speed Boost", "💨", colBtn, function()
+        speedActive = not speedActive
+        buttonList[5].BackgroundColor3 = speedActive and colBtnOn or colBtn
+        local char = player.Character
+        local hum = char and char:FindFirstChildWhichIsA("Humanoid")
+        if hum then hum.WalkSpeed = speedActive and BOOSTED_SPEED or normalSpeed end
+    end)
+    makeButton("FOV Boost", "👁️", colBtn, function()
+        fovBoostActive = not fovBoostActive
+        buttonList[6].BackgroundColor3 = fovBoostActive and colBtnOn or colBtn
+        local cam = workspace.CurrentCamera
+        if cam then cam.FieldOfView = fovBoostActive and BOOSTED_FOV or DEFAULT_FOV end
+    end)
+    makeButton("Float", "🟪", colBtn, function()
+        floatActive = not floatActive
+        buttonList[7].BackgroundColor3 = floatActive and colBtnOn or colBtn
+        if floatActive and (not floatPart or not floatPart.Parent) then
+            local char = player.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if root then
+                -- Plataforma MUITO MAIOR
+                floatPart = Instance.new("Part")
+                floatPart.Name = "Hub11FloatPart"
+                floatPart.Anchored = true
+                floatPart.CanCollide = true
+                floatPart.Transparency = 0.28
+                floatPart.Color = Color3.fromRGB(127,0,255)
+                floatPart.Size = Vector3.new(100,3,100)
+                floatPart.Position = root.Position - Vector3.new(0,5,0)
+                floatPart.Parent = workspace
+            end
+        else
+            if floatPart then floatPart:Destroy() floatPart = nil end
+        end
+    end)
+    makeButton("Platform Multiple", "🟣", colBtn, function()
+        local char = player.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if root then
+            local barrier = Instance.new("Part")
+            barrier.Size = Vector3.new(100,3,100)
+            barrier.Anchored = true
+            barrier.CanCollide = true
+            barrier.Transparency = 0.28
+            barrier.Color = Color3.fromRGB(127,0,255)
+            barrier.Position = root.Position - Vector3.new(0,5,0)
+            barrier.Name = "Hub11Barrier"
+            barrier.Parent = workspace
+            task.delay(10, function() if barrier and barrier.Parent then barrier:Destroy() end end)
+        end
+    end)
+    makeButton("Platform Leave", "❌", colBtnDanger, function()
+        for _, p in ipairs(workspace:GetChildren()) do
+            if p:IsA("Part") and p.Name == "Hub11Barrier" then
+                p:Destroy()
+            end
+        end
+    end)
+    makeButton("Float V2", "⬆️", colAccent, function()
+        local char = player.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not root then return end
+        local forward = root.CFrame.LookVector.Unit
+        local basePos = root.Position + forward * 5
+        for i = 1, 10 do
+            local pos = basePos + forward * (i-1) * 4.2 + Vector3.new(0, i * 1.18, 0)
+            local part = Instance.new("Part")
+            part.Size = Vector3.new(22,2,22)
+            part.Anchored = true
+            part.CanCollide = true
+            part.Transparency = 0.35
+            part.Color = Color3.fromRGB(255,255,255)
+            part.Material = Enum.Material.SmoothPlastic
+            part.Name = "Hub11Stair"
+            part.CFrame = CFrame.new(pos, pos + forward)
+            part.Parent = workspace
+            task.delay(18, function() if part and part.Parent then part:Destroy() end end)
+        end
+    end)
+    makeButton("Aimbot", "🎯", colAccent, function()
+        aimbotActive = not aimbotActive
+        buttonList[#buttonList].BackgroundColor3 = aimbotActive and colBtnOn or colAccent
+        setAimbot(aimbotActive)
+    end)
+
+    if openBtn then openBtn:Destroy() end
+    openBtn = Instance.new("TextButton")
+    openBtn.Name = "OpenMenuButton"
+    openBtn.Text = "☰ Abrir menu"
+    openBtn.Size = UDim2.new(0, 90, 0, 24)
+    openBtn.Position = UDim2.new(0,20, 0, 70)
+    openBtn.BackgroundColor3 = colAccent
+    openBtn.TextColor3 = Color3.fromRGB(255,255,255)
+    openBtn.Font = Enum.Font.GothamBlack
+    openBtn.TextSize = 14
+    openBtn.Parent = screenGui
+    openBtn.Visible = false
+    makeUICorner(openBtn, 12)
+    openBtn.MouseButton1Click:Connect(function()
+        mainFrame.Visible = true
+        openBtn.Visible = false
+    end)
+    makeDraggable(openBtn)
+end
+
+player.CharacterAdded:Connect(function()
+    task.wait(0.1)
+    createMenu()
+    if speedActive then
+        local hum = player.Character:FindFirstChildWhichIsA("Humanoid")
+        if hum then hum.WalkSpeed = BOOSTED_SPEED end
+    end
+    if fovBoostActive then
+        local cam = workspace.CurrentCamera
+        if cam then cam.FieldOfView = BOOSTED_FOV end
+    end
+end)
+
+createMenu()
+
+RunService.Heartbeat:Connect(function()
+    if floatActive and floatPart then
+        local char = player.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if root and floatPart then
+            floatPart.Position = floatPart.Position:Lerp(Vector3.new(root.Position.X, root.Position.Y-5, root.Position.Z), 0.23)
+        end
+    end
+end)
